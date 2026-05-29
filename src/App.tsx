@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback, useMemo } from "react";
+import React, { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import "./App.css";
 import { Tree, Input, Spin, Empty, Dropdown, MenuProps } from "antd";
 import { 
@@ -22,6 +22,7 @@ interface TabObj {
   favIconUrl?: string;
   active?: boolean;
   url?: string;
+  pinned?: boolean;
 }
 
 function buildTabObj(chromeTab: chrome.tabs.Tab): TabObj {
@@ -33,7 +34,8 @@ function buildTabObj(chromeTab: chrome.tabs.Tab): TabObj {
     title: chromeTab.title,
     favIconUrl: chromeTab.favIconUrl,
     active: chromeTab.active,
-    url: chromeTab.url
+    url: chromeTab.url,
+    pinned: chromeTab.pinned ?? false
   };
 }
 
@@ -66,8 +68,10 @@ const App: React.FC = () => {
   const [tabMap, setTabMap] = useState<Record<number, TabObj>>({});
   const [activeKeys, setActiveKeys] = useState<number[]>([]);
   const [searchValue, setSearchValue] = useState('');
+  const [pinnedTabs, setPinnedTabs] = useState<TabObj[]>([]);
   const [expandedKeys, setExpandedKeys] = useState<React.Key[]>([]);
   const [autoExpandParent, setAutoExpandParent] = useState(true);
+
 
   const initTree = useCallback(() => {
     setLoading(true);
@@ -77,6 +81,7 @@ const App: React.FC = () => {
         const newTabMap: Record<number, TabObj> = {};
         const newRoots: TabObj[] = [];
         const newActiveKeys: number[] = [];
+        const newPinnedTabs: TabObj[] = [];
 
         // 1. Create all TabObjs
         tabs.forEach((tab) => {
@@ -92,15 +97,35 @@ const App: React.FC = () => {
           }
         });
 
-        // 2. Link them
+        // 2. Determine which pinned tabs have children (by openerTabId)
+        const pinnedWithChildren = new Set<number>();
         Object.values(newTabMap).forEach((tabObj) => {
-          if (tabObj.openerTabId && newTabMap[tabObj.openerTabId]) {
+          if (tabObj.openerTabId && newTabMap[tabObj.openerTabId]?.pinned) {
+            pinnedWithChildren.add(tabObj.openerTabId);
+          }
+        });
+
+        // 3. Separate pinned tabs without children to the top bar
+        const pinnedBarIds = new Set<number>();
+        Object.values(newTabMap).forEach((tabObj) => {
+          if (tabObj.pinned && !pinnedWithChildren.has(tabObj.id)) {
+            pinnedBarIds.add(tabObj.id);
+            newPinnedTabs.push(tabObj);
+          }
+        });
+        newPinnedTabs.sort((a, b) => a.id - b.id);
+
+        // 4. Link the tree (skip pinned-bar tabs)
+        Object.values(newTabMap).forEach((tabObj) => {
+          if (pinnedBarIds.has(tabObj.id)) return;
+          if (tabObj.openerTabId && newTabMap[tabObj.openerTabId] && !pinnedBarIds.has(tabObj.openerTabId)) {
             newTabMap[tabObj.openerTabId].children.push(tabObj);
           } else {
             newRoots.push(tabObj);
           }
         });
 
+        setPinnedTabs(newPinnedTabs);
         setRoots(newRoots);
         setTabMap(newTabMap);
         setActiveKeys(newActiveKeys);
@@ -113,6 +138,54 @@ const App: React.FC = () => {
   useEffect(() => {
     initTree();
   }, [initTree]);
+
+  // ── Drag-to-close multi-select ──
+  const treeContainerRef = useRef<HTMLDivElement>(null);
+  const flatNodes = useRef<TabObj[]>([]);
+  const [dragRange, setDragRange] = useState<{a:number;b:number}|null>(null);
+
+  const treeData = useMemo(() => filterTreeData(roots, searchValue), [roots, searchValue]);
+
+  // Flatten treeData in DFS order → matches Tree visual order
+  const flatTree = useMemo(() => {
+    const walk = (ns: TabObj[], out: TabObj[] = []) => {
+      ns.forEach(n => { out.push(n); walk(n.children, out); });
+      return out;
+    };
+    return walk(treeData);
+  }, [treeData]);
+
+  useEffect(() => {
+    flatNodes.current = flatTree;
+  }, [flatTree]);
+
+  // Window-level mousemove/mouseup for drag range tracking
+  useEffect(() => {
+    if (!dragRange) return;
+    const onMove = (e: MouseEvent) => {
+      const el = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-tab-id]');
+      if (el) {
+        const id = parseInt(el.getAttribute('data-tab-id')!);
+        const idx = flatNodes.current.findIndex(n => n.id === id);
+        if (idx !== -1) setDragRange(prev => prev ? { a: prev.a, b: idx } : null);
+      }
+    };
+    const onUp = () => setDragRange(prev => {
+      if (!prev) return null;
+      if (prev.a === prev.b) closeTabTree(flatNodes.current[prev.a]); // click, no drag
+      else {
+        const min = Math.min(prev.a, prev.b), max = Math.max(prev.a, prev.b);
+        chrome.tabs.remove(flatNodes.current.slice(min, max + 1).map(n => n.id), () => initTree());
+      }
+      return null;
+    });
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => { window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp); };
+  }, [dragRange, initTree]);
+
+  // Keep total popup height consistent with original (~564px)
+  const treeHeight = pinnedTabs.length > 0 && !loading ? 455 : 500;
 
   const onSearch = (e: React.ChangeEvent<HTMLInputElement>) => {
     const { value } = e.target;
@@ -178,6 +251,14 @@ const App: React.FC = () => {
 
   const renderTabTitle = (nodeData: any) => {
     const node = nodeData as TabObj;
+
+    // Check if node is in drag-close range for highlighting
+    const flat = flatNodes.current;
+    const nodeIdx = flat.findIndex(n => n.id === node.id);
+    const inDragRange = dragRange && nodeIdx !== -1 &&
+      nodeIdx >= Math.min(dragRange.a, dragRange.b) &&
+      nodeIdx <= Math.max(dragRange.a, dragRange.b);
+
     const domain = getDomain(node.url);
     
     const menuItems: MenuProps['items'] = [
@@ -213,7 +294,7 @@ const App: React.FC = () => {
     ];
 
     return (
-      <div className="chrome-tab-item">
+      <div className={`chrome-tab-item${inDragRange ? ' in-close-range' : ''}`} data-tab-id={node.id}>
         <div className="chrome-tab-content" onClick={() => { chrome.tabs.update(node.id, { active: true }) }}>
           <div className="chrome-tab-favicon-wrapper">
              <img
@@ -232,7 +313,12 @@ const App: React.FC = () => {
            <div 
              className="icon-btn close-tree-btn" 
              title={chrome.i18n.getMessage('closeTree')}
-             onClick={(e) => { e.stopPropagation(); closeTabTree(node); }}
+             onMouseDown={(e) => {
+               e.stopPropagation();
+               e.preventDefault();
+               const idx = flatNodes.current.findIndex(n => n.id === node.id);
+               if (idx !== -1) setDragRange({ a: idx, b: idx });
+             }}
            >
              <CloseOutlined />
            </div>
@@ -246,7 +332,7 @@ const App: React.FC = () => {
     );
   };
 
-  const treeData = useMemo(() => filterTreeData(roots, searchValue), [roots, searchValue]);
+
 
   return (
     <div className="App">
@@ -269,7 +355,27 @@ const App: React.FC = () => {
             <GithubOutlined style={{ fontSize: '20px', color: '#5f6368' }} />
          </a>
       </div>
-      <div className="tree-container">  
+      {/* Pinned Tabs Bar — compact favicon icons */}
+      {pinnedTabs.length > 0 && !loading && (
+        <div className="pinned-tabs-bar">
+          {pinnedTabs.map(tab => (
+            <div
+              key={tab.id}
+              className={`pinned-tab-item ${tab.active ? 'pinned-tab-active' : ''}`}
+              onClick={() => chrome.tabs.update(tab.id, { active: true })}
+              title={tab.title}
+            >
+              <img
+                className="pinned-tab-favicon"
+                src={tab.favIconUrl || faviconNewtabIcon}
+                alt=""
+                onError={(e) => { (e.target as HTMLImageElement).src = faviconNewtabIcon; }}
+              />
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="tree-container" ref={treeContainerRef}>  
         {loading ? (
           <div style={{ textAlign: 'center', padding: '40px' }}>
             <Spin />
@@ -287,7 +393,7 @@ const App: React.FC = () => {
             treeData={treeData}
             selectedKeys={activeKeys}
             titleRender={renderTabTitle}
-            height={500} // Virtual scroll for performance
+            height={treeHeight}
             itemHeight={40} // Reduced height
           />
         ) : (
